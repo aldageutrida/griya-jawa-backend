@@ -6,10 +6,12 @@ const express = require('express');
 const cors = require('cors');
 const { createClient } = require('@supabase/supabase-js');
 
+const JWT_SECRET = 'KUNCI_RAHASIA_SUPER_APP';
+
 // Fungsi Untuk Menginisialisasi Express
 const app = express();
 app.use(cors());
-app.use(express.json()); 
+app.use(express.json());
 
 // Fungsi untuk menghubungkan ke Supabase (menggunakan Service Role Key untuk bypass RLS)
 const supabase = createClient(
@@ -83,7 +85,7 @@ app.get('/api/notifications', async (req, res) => {
 
     // LOGIKA PUBLIC vs PRIVATE
     const publicModules = ['global', 'warung_jati'];
-    
+
     if (!publicModules.includes(module_name)) {
       // JIKA PRIVATE: Wajib ada target_user_id (user harus login)
       if (!target_user_id) {
@@ -211,17 +213,27 @@ app.post('/api/login', async (req, res) => {
 
         // Cocokkan password pakai Bcrypt (karena di DB namanya password_hash)
         const isPasswordValid = await bcrypt.compare(password, user.password_hash);
-        
+
         if (!isPasswordValid) {
             return res.status(401).json({ message: "Email atau password salah!" });
         }
 
         // Bikin Token JWT (Menyimpan ID dan ROLE)
         const token = jwt.sign(
-            { userId: user.id, role: user.user_role }, 
-            'KUNCI_RAHASIA_SUPER_APP', 
-            { expiresIn: '1d' } 
+            { userId: user.id, role: user.user_role },
+            JWT_SECRET,
+            { expiresIn: '1d' }
         );
+
+        const { error: historyError } = await supabase
+            .from('login_history')
+            .insert([{
+                user_id: user.id,
+                ip_address: req.ip,
+                user_agent: req.get('user-agent') || null
+            }]);
+
+        if (historyError) throw historyError;
 
         // Kirim balasan ke aplikasi
         res.status(200).json({
@@ -231,12 +243,52 @@ app.post('/api/login', async (req, res) => {
                 id: user.id,
                 email: user.email,
                 full_name: user.full_name,
-                role: user.user_role 
+                role: user.user_role
             }
         });
 
     } catch (err) {
         res.status(500).json({ message: "Terjadi kesalahan server", error: err.message });
+    }
+});
+
+// ENDPOINT: AMBIL RIWAYAT LOGIN USER (GET /api/login-history)
+app.get('/api/login-history', async (req, res) => {
+    const authorization = req.get('authorization');
+    const [scheme, token] = authorization ? authorization.split(' ') : [];
+
+    if (scheme !== 'Bearer' || !token) {
+        return res.status(401).json({ message: 'Token login wajib dikirim!' });
+    }
+
+    let userId;
+    try {
+        const payload = jwt.verify(token, JWT_SECRET);
+        userId = payload.userId;
+        if (!userId) {
+            return res.status(401).json({ message: 'Token login tidak valid!' });
+        }
+    } catch (err) {
+        return res.status(401).json({ message: 'Token login tidak valid!' });
+    }
+
+    try {
+        const { data, error } = await supabase
+            .from('login_history')
+            .select('id, logged_in_at, ip_address, user_agent')
+            .eq('user_id', String(userId))
+            .order('logged_in_at', { ascending: false });
+
+        if (error) throw error;
+
+        res.status(200).json({
+            message: 'Berhasil mengambil riwayat login!',
+            total: data.length,
+            data
+        });
+    } catch (err) {
+        console.error('Error mengambil riwayat login:', err);
+        res.status(500).json({ message: 'Terjadi kesalahan server', error: err.message });
     }
 });
 
