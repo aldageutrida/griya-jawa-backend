@@ -1,6 +1,7 @@
 const express = require('express');
 const requireModuleApiKey = require('../middleware/require-module-api-key');
 const getFirebaseMessaging = require('../services/firebase-messaging');
+const { validDeviceId, requireRegisteredDevice } = require('../services/device-auth');
 
 function createNotificationsRouter(supabase) {
   const router = express.Router();
@@ -9,7 +10,7 @@ function createNotificationsRouter(supabase) {
     let savedNotificationId;
 
     try {
-      const { target_user_id, title, body } = req.body || {};
+      const { target_user_id, device_id: deviceId, title, body } = req.body || {};
       if (
         typeof target_user_id !== 'string' ||
         !target_user_id.trim() ||
@@ -22,12 +23,19 @@ function createNotificationsRouter(supabase) {
           error: 'target_user_id, module_name, title, dan body wajib diisi!'
         });
       }
+      if (deviceId !== undefined && (typeof deviceId !== 'string' || !validDeviceId(deviceId))) {
+        return res.status(400).json({ error: 'device_id tidak valid.' });
+      }
 
-      const { data: tokens, error: tokenError } = await supabase
+      const tokenQuery = supabase
         .from('device_tokens')
         .select('fcm_token')
         .eq('module_user_id', target_user_id.trim())
         .eq('module_name', req.integrationModuleName);
+      if (typeof deviceId === 'string') {
+        tokenQuery.eq('device_id', deviceId.trim());
+      }
+      const { data: tokens, error: tokenError } = await tokenQuery;
       if (tokenError) throw tokenError;
 
       const messaging = tokens.length > 0 ? getFirebaseMessaging() : null;
@@ -36,6 +44,7 @@ function createNotificationsRouter(supabase) {
         .insert([{
           target_user_id: target_user_id.trim(),
           module_name: req.integrationModuleName,
+          device_id: typeof deviceId === 'string' ? deviceId.trim() : null,
           title: title.trim(),
           body: body.trim()
         }])
@@ -81,7 +90,9 @@ function createNotificationsRouter(supabase) {
     }
   });
 
-  router.post('/device-tokens', requireModuleApiKey, async (req, res) => {
+  router.post('/device-tokens', requireModuleApiKey,
+    (req, res, next) => requireRegisteredDevice(supabase, req, res, next),
+    async (req, res) => {
     const { module_user_id, fcm_token } = req.body || {};
     if (
       typeof module_user_id !== 'string' ||
@@ -100,10 +111,11 @@ function createNotificationsRouter(supabase) {
         .upsert([{
           module_name: req.integrationModuleName,
           module_user_id: module_user_id.trim(),
+          device_id: req.deviceId,
           fcm_token: fcm_token.trim(),
           updated_at: new Date().toISOString()
-        }], { onConflict: 'module_name,module_user_id,fcm_token' })
-        .select('id, module_name, module_user_id, updated_at')
+        }], { onConflict: 'module_name,module_user_id,device_id,fcm_token' })
+        .select('id, module_name, module_user_id, device_id, updated_at')
         .single();
       if (error) throw error;
 

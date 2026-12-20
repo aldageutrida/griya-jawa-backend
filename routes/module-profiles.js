@@ -1,9 +1,15 @@
 const express = require('express');
+const { randomUUID } = require('crypto');
 const {
   getModuleApiKey,
   isSupportedModule,
   validModuleApiKey
 } = require('../config/module-api-keys');
+const {
+  hashDeviceToken,
+  validDeviceId,
+  requireRegisteredDeviceId
+} = require('../services/device-auth');
 
 const PROFILE_FIELDS = {
   full_name: 120,
@@ -53,6 +59,46 @@ function validDeviceInfo(value) {
 function createModuleProfilesRouter(supabase) {
   const router = express.Router();
 
+  router.post('/api/device/register', async (req, res) => {
+    const deviceId = typeof req.body?.device_id === 'string' ? req.body.device_id.trim() : '';
+    if (!validDeviceId(deviceId)) {
+      return res.status(400).json({
+        success: false,
+        message: 'device_id tidak valid.',
+        data: null
+      });
+    }
+    const deviceToken = randomUUID().replace(/-/g, '') + randomUUID().replace(/-/g, '');
+    try {
+      const { error } = await supabase
+        .from('devices')
+        .insert([{
+          device_id: deviceId,
+          token_hash: hashDeviceToken(deviceToken)
+        }]);
+      if (error?.code === '23505') {
+        return res.status(409).json({
+          success: false,
+          message: 'Perangkat sudah terdaftar.',
+          data: null
+        });
+      }
+      if (error) throw error;
+      return res.status(201).json({
+        success: true,
+        message: 'Perangkat berhasil didaftarkan.',
+        data: { device_id: deviceId, device_token: deviceToken }
+      });
+    } catch (error) {
+      console.error('Registrasi perangkat:', error);
+      return res.status(500).json({
+        success: false,
+        message: 'Gagal mendaftarkan perangkat.',
+        data: null
+      });
+    }
+  });
+
   function requireModuleEventKey(req, res, next) {
     const moduleName = req.body?.module_name;
     if (!isSupportedModule(moduleName)) {
@@ -78,15 +124,6 @@ function createModuleProfilesRouter(supabase) {
       .maybeSingle();
   }
 
-  async function getAccount(req, moduleUserId) {
-    return supabase
-      .from('user_module_accounts_griya')
-      .select('id')
-      .eq('module_name', req.integrationModuleName)
-      .eq('module_user_id', moduleUserId)
-      .maybeSingle();
-  }
-
   router.post('/api/module-events/login', requireModuleEventKey, async (req, res) => {
     try {
       const {
@@ -99,6 +136,8 @@ function createModuleProfilesRouter(supabase) {
         account_status: accountStatus,
         device_info: deviceInfo = {}
       } = req.body || {};
+      const deviceId = await requireRegisteredDeviceId(supabase, req, res);
+      if (!deviceId) return;
       if (!safeString(moduleUserId, 100)) {
         return res.status(400).json({ success: false, message: 'module_user_id wajib diisi.' });
       }
@@ -120,6 +159,7 @@ function createModuleProfilesRouter(supabase) {
         .upsert([{
           module_name: req.integrationModuleName,
           module_user_id: moduleUserId.trim(),
+          device_id: deviceId,
           full_name: typeof fullName === 'string' ? fullName.trim() || null : null,
           email: typeof email === 'string' ? email.trim().toLowerCase() || null : null,
           phone: typeof phone === 'string' ? phone.trim() || null : null,
@@ -127,17 +167,19 @@ function createModuleProfilesRouter(supabase) {
           profile_photo_url: typeof profilePhotoUrl === 'string' ? profilePhotoUrl.trim() || null : null,
           account_status: typeof accountStatus === 'string' ? accountStatus.trim() || 'active' : 'active',
           last_login_at: now,
+          last_used_at: now,
           updated_at: now
-        }], { onConflict: 'module_name,module_user_id' })
+        }], { onConflict: 'device_id,module_name,module_user_id' })
         .select('id')
         .single();
       if (accountError) throw accountError;
 
-      const sessionId = crypto.randomUUID();
+      const sessionId = randomUUID();
       const { error: sessionError } = await supabase
         .from('user_login_history_griya')
         .insert([{
           account_id: account.id,
+          device_id: deviceId,
           session_id: sessionId,
           login_at: now,
           status: 'active',
@@ -153,6 +195,7 @@ function createModuleProfilesRouter(supabase) {
           session_id: sessionId,
           module_name: req.integrationModuleName,
           module_user_id: moduleUserId.trim(),
+          device_id: deviceId,
           status: 'active'
         }
       });
@@ -165,6 +208,8 @@ function createModuleProfilesRouter(supabase) {
   router.post('/api/module-events/profile', requireModuleEventKey, async (req, res) => {
     try {
       const { module_user_id: moduleUserId } = req.body || {};
+      const deviceId = await requireRegisteredDeviceId(supabase, req, res);
+      if (!deviceId) return;
       if (!safeString(moduleUserId, 100)) {
         return res.status(400).json({ success: false, message: 'module_user_id wajib diisi.' });
       }
@@ -183,6 +228,7 @@ function createModuleProfilesRouter(supabase) {
       const { data, error } = await supabase
         .from('user_module_accounts_griya')
         .update(changes)
+        .eq('device_id', deviceId)
         .eq('module_name', req.integrationModuleName)
         .eq('module_user_id', moduleUserId.trim())
         .select('id')
@@ -207,16 +253,27 @@ function createModuleProfilesRouter(supabase) {
     }
 
     try {
-      const { data: account, error: accountError } = await getAccount(req, moduleUserId.trim());
+      const deviceId = await requireRegisteredDeviceId(supabase, req, res);
+      if (!deviceId) return;
+      const { data: account, error: accountError } = await supabase
+        .from('user_module_accounts_griya')
+        .select('id')
+        .eq('device_id', deviceId)
+        .eq('module_name', req.integrationModuleName)
+        .eq('module_user_id', moduleUserId.trim())
+        .maybeSingle();
       if (accountError) throw accountError;
-      if (!account) return res.status(404).json({ success: false, message: 'Akun modul tidak ditemukan.' });
+      if (!account) return res.status(404).json({ success: false, message: 'Akun modul belum terdaftar.' });
 
       const values = { status };
-      if (status !== 'active') values.logout_at = new Date().toISOString();
+      if (status !== 'active') {
+        values.ended_at = new Date().toISOString();
+      }
       const { data, error } = await supabase
         .from('user_login_history_griya')
         .update(values)
         .eq('account_id', account.id)
+        .eq('device_id', deviceId)
         .eq('session_id', sessionId)
         .eq('status', 'active')
         .select('session_id')

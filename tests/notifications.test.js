@@ -90,6 +90,7 @@ test('notification API key is scoped to the module and sender cannot impersonate
         body: JSON.stringify({
           module_name: 'kang_jati',
           target_user_id: 'user-42',
+          device_id: 'test-device-id',
           title: 'Test',
           body: 'Message'
         })
@@ -101,12 +102,14 @@ test('notification API key is scoped to the module and sender cannot impersonate
       const tokenLookup = operations.find((operation) => operation.table === 'device_tokens');
       assert.deepEqual(tokenLookup.filters, [
         ['module_user_id', 'user-42'],
-        ['module_name', 'kang_jati']
+        ['module_name', 'kang_jati'],
+        ['device_id', 'test-device-id']
       ]);
       const notificationWrite = operations.find((operation) => operation.table === 'notifications');
       assert.deepEqual(notificationWrite.rows[0], {
         target_user_id: 'user-42',
         module_name: 'kang_jati',
+        device_id: 'test-device-id',
         title: 'Test',
         body: 'Message'
       });

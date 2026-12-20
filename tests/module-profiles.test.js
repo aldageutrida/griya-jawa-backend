@@ -3,8 +3,9 @@ const { once } = require('node:events');
 const test = require('node:test');
 const express = require('express');
 const createModuleProfilesRouter = require('../routes/module-profiles');
+const { hashDeviceToken } = require('../services/device-auth');
 
-function createSupabaseMock() {
+function createSupabaseMock({ deviceRegistrationError = null } = {}) {
   const operations = [];
 
   return {
@@ -46,10 +47,28 @@ function createSupabaseMock() {
             if (table === 'modules') {
               return { data: { name: 'kang_jati', is_active: true }, error: null };
             }
+            if (table === 'devices') {
+              return {
+                data: {
+                  device_id: 'test-device-id',
+                  token_hash: hashDeviceToken('verified-device-token')
+                },
+                error: null
+              };
+            }
+            if (table === 'user_module_accounts_griya') {
+              return { data: { id: 'griya-account-id' }, error: null };
+            }
             if (operation.type === 'select') {
               return { data: { id: 'griya-account-id' }, error: null };
             }
             return { data: { session_id: operation.filters.find(([key]) => key === 'session_id')?.[1] }, error: null };
+          },
+          then(resolve, reject) {
+            const error = table === 'devices' && operation.type === 'insert'
+              ? deviceRegistrationError
+              : null;
+            return Promise.resolve({ data: null, error }).then(resolve, reject);
           }
         };
       }
@@ -72,6 +91,25 @@ async function withServer(supabase, callback) {
   }
 }
 
+test('device registration does not replace an existing device token', async () => {
+  const { client: supabase, operations } = createSupabaseMock({
+    deviceRegistrationError: { code: '23505' }
+  });
+
+  await withServer(supabase, async (baseUrl) => {
+    const response = await fetch(`${baseUrl}/api/device/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ device_id: 'test-device-id' })
+    });
+    const result = await response.json();
+
+    assert.equal(response.status, 409);
+    assert.equal(result.success, false);
+    assert.equal(operations[0].type, 'insert');
+  });
+});
+
 test('module login writes a new Griya account session and requires the module API key', async () => {
   const previousKey = process.env.KANG_JATI_API_KEY;
   process.env.KANG_JATI_API_KEY = 'kang-jati-test-key';
@@ -82,6 +120,7 @@ test('module login writes a new Griya account session and requires the module AP
       const url = `${baseUrl}/api/module-events/login`;
       const body = {
         module_name: 'kang_jati',
+        device_id: 'test-device-id',
         module_user_id: 'worker-id',
         full_name: 'Worker',
         email: 'worker@example.com',
@@ -102,7 +141,11 @@ test('module login writes a new Griya account session and requires the module AP
 
       const accepted = await fetch(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-API-Key': 'kang-jati-test-key' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-API-Key': 'kang-jati-test-key',
+          'X-Device-Token': 'verified-device-token'
+        },
         body: JSON.stringify(body)
       });
       const result = await accepted.json();
@@ -123,6 +166,8 @@ test('module login writes a new Griya account session and requires the module AP
       );
       assert.equal(sessionWrite.rows[0].status, 'active');
       assert.equal(sessionWrite.rows[0].session_id, result.data.session_id);
+      assert.equal(sessionWrite.rows[0].device_id, 'test-device-id');
+      assert.ok(sessionWrite.rows[0].account_id);
       assert.deepEqual(sessionWrite.rows[0].device_info, { platform: 'web' });
     });
   } finally {
@@ -141,9 +186,14 @@ test('module logout updates only the matching active history record', async () =
     await withServer(supabase, async (baseUrl) => {
       const response = await fetch(`${baseUrl}/api/module-events/logout`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-API-Key': 'kang-jati-test-key' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-API-Key': 'kang-jati-test-key',
+          'X-Device-Token': 'verified-device-token'
+        },
         body: JSON.stringify({
           module_name: 'kang_jati',
+          device_id: 'test-device-id',
           module_user_id: 'worker-id',
           session_id: sessionId
         })
@@ -154,18 +204,12 @@ test('module logout updates only the matching active history record', async () =
         operation.table === 'user_login_history_griya' && operation.type === 'update'
       );
       assert.equal(update.values.status, 'logged_out');
-      assert.ok(update.values.logout_at);
+      assert.ok(update.values.ended_at);
       assert.deepEqual(update.filters, [
         ['account_id', 'griya-account-id'],
+        ['device_id', 'test-device-id'],
         ['session_id', sessionId],
         ['status', 'active']
-      ]);
-      const accountLookup = operations.find((operation) =>
-        operation.table === 'user_module_accounts_griya' && operation.type === 'select'
-      );
-      assert.deepEqual(accountLookup.filters, [
-        ['module_name', 'kang_jati'],
-        ['module_user_id', 'worker-id']
       ]);
     });
   } finally {
@@ -184,9 +228,14 @@ test('trusted module can mark an active session expired or revoked', async () =>
     await withServer(supabase, async (baseUrl) => {
       const response = await fetch(`${baseUrl}/api/module-events/session-status`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-API-Key': 'kang-jati-test-key' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-API-Key': 'kang-jati-test-key',
+          'X-Device-Token': 'verified-device-token'
+        },
         body: JSON.stringify({
           module_name: 'kang_jati',
+          device_id: 'test-device-id',
           module_user_id: 'worker-id',
           session_id: sessionId,
           status: 'expired'
@@ -198,7 +247,7 @@ test('trusted module can mark an active session expired or revoked', async () =>
         operation.table === 'user_login_history_griya' && operation.type === 'update'
       );
       assert.equal(update.values.status, 'expired');
-      assert.ok(update.values.logout_at);
+      assert.ok(update.values.ended_at);
     });
   } finally {
     if (previousKey === undefined) delete process.env.KANG_JATI_API_KEY;
