@@ -12,6 +12,10 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 
+app.get('/', (req, res) => {
+  res.json({ message: 'API Griya Jawa III Berjalan!' });
+});
+
 app.use('/api', createModulesRouter(supabase));
 app.use('/api', createNotificationsRouter(supabase));
 app.use(createModuleProfilesRouter(supabase));
