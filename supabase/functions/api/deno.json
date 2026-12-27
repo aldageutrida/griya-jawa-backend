@@ -1,0 +1,12 @@
+{
+  "imports": {
+    "express": "npm:express@4",
+    "@supabase/supabase-js": "npm:@supabase/supabase-js@2"
+  },
+  "nodeModulesDir": "auto",
+  "lint": {
+    "rules": {
+      "exclude": ["no-explicit-any", "require-await", "no-import-prefix"]
+    }
+  }
+}

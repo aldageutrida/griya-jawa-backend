@@ -19,7 +19,7 @@ const verifiedUser = {
   app_metadata: { role: 'member' }
 };
 
-function createSupabaseMock() {
+function createSupabaseMock({ activeSessionDevices = ['test-device-id'] } = {}) {
   const operations = [];
 
   function from(table) {
@@ -61,6 +61,10 @@ function createSupabaseMock() {
         operation.filters.push([column, values]);
         return this;
       },
+      or(filters) {
+        operation.filters.push(['or', filters]);
+        return this;
+      },
       neq(column, value) {
         operation.filters.push([column, value, 'neq']);
         return this;
@@ -77,6 +81,12 @@ function createSupabaseMock() {
               device_id: 'test-device-id',
               token_hash: hashDeviceToken('verified-device-token')
             },
+            error: null
+          };
+        }
+        if (operation.table === 'notifications' && ['update', 'delete'].includes(operation.type)) {
+          return {
+            data: { id: 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', is_read: true },
             error: null
           };
         }
@@ -112,6 +122,11 @@ function createSupabaseMock() {
           }]
           : operation.table === 'user_module_accounts_griya' && operation.type === 'select'
             ? [{ id: 'owned-account-id', module_name: 'kang_jati', module_user_id: verifiedUser.id }]
+            : operation.table === 'module_sessions' && operation.type === 'select'
+              ? activeSessionDevices
+                .filter((deviceId) => !operation.filters.some(([column, value]) =>
+                  column === 'device_id' && value !== deviceId))
+                .map((device_id) => ({ device_id }))
           : [];
         return Promise.resolve({ data, count: data.length, error: null }).then(resolve, reject);
       }
@@ -270,6 +285,32 @@ test('device token registration derives ownership from the verified module token
     assert.equal(tokenWrite.rows[0].module_user_id, verifiedUser.id);
     assert.equal(tokenWrite.rows[0].device_id, 'test-device-id');
     assert.equal(tokenWrite.rows[0].fcm_token, 'fcm-token-value');
+    const activeSessions = operations.find((operation) => operation.table === 'module_sessions');
+    assert.deepEqual(activeSessions.filters.slice(0, 3), [
+      ['module_name', 'kang_jati'],
+      ['module_user_id', verifiedUser.id],
+      ['status', 'active']
+    ]);
+    assert.match(activeSessions.filters[3][1], /expires_at\.is\.null,expires_at\.gt\./);
+    assert.deepEqual(activeSessions.filters[4], ['device_id', 'test-device-id']);
+  });
+});
+
+test('device token registration rejects a device without an active session', async () => {
+  const { client: supabase, operations } = createSupabaseMock({ activeSessionDevices: [] });
+  const handler = { supabase, tokens: [] };
+
+  await withServer(handler, async (baseUrl) => {
+    const response = await fetch(`${baseUrl}/api/profile/kang_jati/device-token`, {
+      method: 'POST',
+      headers: { ...deviceHeaders, Authorization: 'Bearer valid-module-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fcm_token: 'fcm-token-value' })
+    });
+
+    assert.equal(response.status, 403);
+    assert.equal(operations.some((operation) =>
+      operation.table === 'device_tokens' && operation.type === 'upsert'
+    ), false);
   });
 });
 
@@ -289,6 +330,76 @@ test('notification history is restricted to the verified module user', async () 
       operation.table === 'notifications' && operation.type === 'select'
     );
     assert.deepEqual(notificationRead.filters, [
+      ['module_name', 'kang_jati'],
+      ['target_user_id', verifiedUser.id]
+    ]);
+  });
+});
+
+test('marking one notification read is scoped to the verified module user', async () => {
+  const { client: supabase, operations } = createSupabaseMock();
+  const handler = { supabase, tokens: [] };
+  const notificationId = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11';
+
+  await withServer(handler, async (baseUrl) => {
+    const response = await fetch(`${baseUrl}/api/profile/kang_jati/notifications/${notificationId}/read`, {
+      method: 'PATCH',
+      headers: { Authorization: 'Bearer valid-module-token' }
+    });
+
+    assert.equal(response.status, 200);
+    const update = operations.find((operation) =>
+      operation.table === 'notifications' && operation.type === 'update'
+    );
+    assert.deepEqual(update.values, { is_read: true });
+    assert.deepEqual(update.filters, [
+      ['id', notificationId],
+      ['module_name', 'kang_jati'],
+      ['target_user_id', verifiedUser.id]
+    ]);
+  });
+});
+
+test('marking all notifications read only updates unread notifications for the verified user', async () => {
+  const { client: supabase, operations } = createSupabaseMock();
+  const handler = { supabase, tokens: [] };
+
+  await withServer(handler, async (baseUrl) => {
+    const response = await fetch(`${baseUrl}/api/profile/kang_jati/notifications/read-all`, {
+      method: 'PATCH',
+      headers: { Authorization: 'Bearer valid-module-token' }
+    });
+
+    assert.equal(response.status, 200);
+    const update = operations.find((operation) =>
+      operation.table === 'notifications' && operation.type === 'update'
+    );
+    assert.deepEqual(update.values, { is_read: true });
+    assert.deepEqual(update.filters, [
+      ['module_name', 'kang_jati'],
+      ['target_user_id', verifiedUser.id],
+      ['is_read', false]
+    ]);
+  });
+});
+
+test('notification deletion is scoped to the verified module user', async () => {
+  const { client: supabase, operations } = createSupabaseMock();
+  const handler = { supabase, tokens: [] };
+  const notificationId = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11';
+
+  await withServer(handler, async (baseUrl) => {
+    const response = await fetch(`${baseUrl}/api/profile/kang_jati/notifications/${notificationId}`, {
+      method: 'DELETE',
+      headers: { Authorization: 'Bearer valid-module-token' }
+    });
+
+    assert.equal(response.status, 200);
+    const deletion = operations.find((operation) =>
+      operation.table === 'notifications' && operation.type === 'delete'
+    );
+    assert.deepEqual(deletion.filters, [
+      ['id', notificationId],
       ['module_name', 'kang_jati'],
       ['target_user_id', verifiedUser.id]
     ]);

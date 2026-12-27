@@ -176,6 +176,56 @@ test('module login writes a new Griya account session and requires the module AP
   }
 });
 
+test('multi-device login leaves sessions on both devices active', async () => {
+  const previousKey = process.env.KANG_JATI_API_KEY;
+  process.env.KANG_JATI_API_KEY = 'kang-jati-test-key';
+  const { client: supabase, operations } = createSupabaseMock();
+
+  try {
+    await withServer(supabase, async (baseUrl) => {
+      for (const deviceId of ['test-device-id', 'another-device-id']) {
+        const response = await fetch(`${baseUrl}/api/module-events/login`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-API-Key': 'kang-jati-test-key',
+            'X-Device-Token': 'verified-device-token'
+          },
+          body: JSON.stringify({
+            module_name: 'kang_jati',
+            module_user_id: 'worker-id',
+            device_id: deviceId
+          })
+        });
+        assert.equal(response.status, 201);
+      }
+
+      const accountWrites = operations.filter((operation) =>
+        operation.table === 'user_module_accounts_griya' && operation.type === 'upsert'
+      );
+      assert.deepEqual(accountWrites.map((operation) => operation.rows[0].device_id), [
+        'test-device-id',
+        'another-device-id'
+      ]);
+      const historyWrites = operations.filter((operation) =>
+        operation.table === 'user_login_history_griya' && operation.type === 'insert'
+      );
+      assert.equal(historyWrites.length, 2);
+      assert.deepEqual(historyWrites.map((operation) => operation.rows[0].status), ['active', 'active']);
+      assert.deepEqual(historyWrites.map((operation) => operation.rows[0].device_id), [
+        'test-device-id',
+        'another-device-id'
+      ]);
+      assert.equal(operations.some((operation) =>
+        operation.table === 'user_login_history_griya' && operation.type === 'update'
+      ), false);
+    });
+  } finally {
+    if (previousKey === undefined) delete process.env.KANG_JATI_API_KEY;
+    else process.env.KANG_JATI_API_KEY = previousKey;
+  }
+});
+
 test('module logout updates only the matching active history record', async () => {
   const previousKey = process.env.KANG_JATI_API_KEY;
   process.env.KANG_JATI_API_KEY = 'kang-jati-test-key';

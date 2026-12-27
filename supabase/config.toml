@@ -1,0 +1,4 @@
+project_id = "griya-jawa-backend"
+
+[functions.api]
+verify_jwt = falseTest-Path .\supabase\config.toml

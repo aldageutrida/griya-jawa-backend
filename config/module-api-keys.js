@@ -15,7 +15,7 @@ function getModuleApiKey(moduleName) {
   if (namedKey) return namedKey;
 
   if (!process.env.MODULE_API_KEYS) return null;
-  try {
+  try {  
     const keys = JSON.parse(process.env.MODULE_API_KEYS);
     return typeof keys?.[moduleName] === 'string' && keys[moduleName]
       ? keys[moduleName]

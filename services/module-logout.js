@@ -1,5 +1,3 @@
-const { isSupportedModule } = require('../config/module-api-keys');
-
 class ModuleLogoutError extends Error {
   constructor(message, statusCode) {
     super(message);
@@ -9,9 +7,6 @@ class ModuleLogoutError extends Error {
 }
 
 async function requestModuleLogout({ moduleName, deviceId, moduleUserId, sessionId }, fetchImpl = fetch) {
-  if (!isSupportedModule(moduleName)) {
-    throw new ModuleLogoutError('Modul sesi tidak didukung.', 503);
-  }
   const prefix = moduleName.toUpperCase();
   const endpoint = process.env[`${prefix}_LOGOUT_URL`];
   const apiKey = process.env[`${prefix}_LOGOUT_API_KEY`];
@@ -38,13 +33,7 @@ async function requestModuleLogout({ moduleName, deviceId, moduleUserId, session
         'Content-Type': 'application/json',
         'X-API-Key': apiKey
       },
-      body: JSON.stringify({
-        module_name: moduleName,
-        device_id: deviceId,
-        module_user_id: moduleUserId,
-        session_id: sessionId
-      }),
-      redirect: 'error',
+      body: JSON.stringify({ device_id: deviceId, module_user_id: moduleUserId, session_id: sessionId }),
       signal: controller.signal
     });
     let result;

@@ -18,6 +18,8 @@ Apply migrations in timestamp order:
 8. `20261224000000_device_profile_canonical_history.sql`
 9. `20261225000000_enforce_device_scoped_module_accounts.sql`
 10. `20261226000000_preserve_module_login_history.sql`
+11. `20261227000000_notifications_device_scoping.sql`
+12. `20261228000000_sync_module_sessions_with_login_history.sql`
 
 Do not edit a migration that has already been applied. Create a new forward
 migration for later database changes.
@@ -27,9 +29,11 @@ login-history table is `user_login_history_griya`. It stores `login_at`,
 `ended_at`, `status`, `device_id`, `device_info`, and a unique `session_id`.
 Each account requires a device, and account identity is unique by device,
 module, and module user ID. History is constrained to the same device as its
-account. `module_profiles`
-and `module_sessions` are legacy structures and are not used by the new profile
-routes.
+account. `module_sessions` mirrors the session ID, device, status, and device
+information from login history; a database trigger keeps both tables in sync.
+All supported modules currently allow simultaneous sessions on multiple
+devices. Notifications and FCM token registration require an active,
+unexpired module session on the corresponding device.
 
 The final migration backfills device IDs only when a history row identifies one
 unambiguous device for its account. It stops without changing null or conflicting
@@ -45,9 +49,16 @@ Configure these server-only values:
 - `SUPABASE_SERVICE_KEY`
 - `SUPABASE_ANON_KEY`
 - `FIREBASE_SERVICE_ACCOUNT_JSON`
+- `FRONTEND_ORIGINS` for the `api` Edge Function (comma-separated exact origins)
 - `MODULE_API_KEYS` or `<MODULE>_API_KEY`
 - `<MODULE>_SUPABASE_URL` and `<MODULE>_SUPABASE_ANON_KEY`
 - `<MODULE>_LOGOUT_URL` and `<MODULE>_LOGOUT_API_KEY` for each module logout adapter
+
+The `api` Edge Function uses `SUPABASE_SERVICE_KEY` or
+`SUPABASE_SERVICE_ROLE_KEY` as a server-side secret to access protected tables.
+Never expose either key to client applications.
+Set `FRONTEND_ORIGINS` to the browser frontend origins that may call the Edge
+Function, for example `https://app.example.com,http://localhost:5173`.
 
 Module API keys must never be placed in the Flutter application. Module anon
 keys and access tokens must not be sent to other modules.
@@ -160,8 +171,8 @@ Trusted server-to-server endpoints require `X-API-Key` and the matching
 FCM tokens are scoped by `module_name`, `module_user_id`, and `device_id`.
 Register them with `X-Device-ID` and `X-Device-Token`; for trusted notification
 delivery, `send-notification` accepts optional `device_id` to target one
-device. Without `device_id`, it sends to all registered devices for that module
-user.
+device. Without `device_id`, it sends only to registered devices with an
+active, unexpired session for that module user.
 
 Login request example:
 
@@ -215,15 +226,23 @@ Logout event request example (after the module has ended the auth session):
 ## Module-token profile route
 
 The module-token endpoints require the module's Supabase access token as a
-Bearer token and `X-Device-ID` plus `X-Device-Token` for the registered device.
+Bearer token. Routes that operate on device-bound data also require
+`X-Device-ID` and `X-Device-Token` for the registered device.
 
 | Method | Endpoint | Purpose |
 |---|---|---|
 | POST | `/api/profile/:moduleName/login` | Derive the user from the verified token and record a new session |
 | POST | `/api/profile/:moduleName/activity` | Mark a resumed account as most recently used |
+| GET | `/api/profile/:moduleName/notifications` | Read the verified user's notifications |
+| PATCH | `/api/profile/:moduleName/notifications/:notificationId/read` | Mark one owned notification as read |
+| PATCH | `/api/profile/:moduleName/notifications/read-all` | Mark all unread notifications as read |
+| DELETE | `/api/profile/:moduleName/notifications/:notificationId` | Delete one owned notification |
 | GET | `/api/profile/:moduleName/accounts` | Read the verified user's account on this device |
 | GET | `/api/profile/:moduleName/sessions` | Read this user's sessions on this device |
 | POST | `/api/profile/:moduleName/logout` | Ask the owning module to end this user's selected session |
+
+Notification routes are scoped to the verified user and module from the Bearer
+token and do not require device headers.
 
 `POST /api/profile/:moduleName/login` records a fresh login in
 `user_login_history_griya` and returns a backend-issued `session_id`. When an

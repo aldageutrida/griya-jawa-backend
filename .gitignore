@@ -1,8 +1,19 @@
 # Dependencies
 node_modules/
+supabase/functions/api/node_modules/
 
-# Environment variables
+# Environment files — abaikan semua .env di mana pun
 .env
+.env.*
+**/.env
+**/.env.*
+
+# Tapi izinkan template .env.example
+!.env.example
+!**/.env.example
+
+# Supabase temp
+supabase/.temp/
 
 # IDE / OS files
 .DS_Store

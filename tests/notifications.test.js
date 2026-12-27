@@ -3,8 +3,9 @@ const { once } = require('node:events');
 const test = require('node:test');
 const express = require('express');
 const createNotificationsRouter = require('../routes/notifications');
+const { hashDeviceToken } = require('../services/device-auth');
 
-function createSupabaseMock() {
+function createSupabaseMock({ activeSessionDevices = ['test-device-id'] } = {}) {
   const operations = [];
 
   const supabase = {
@@ -21,12 +22,29 @@ function createSupabaseMock() {
           operation.filters.push([column, value]);
           return this;
         },
+        in(column, values) {
+          operation.filters.push([column, values, 'in']);
+          return this;
+        },
+        or(filters) {
+          operation.filters.push(['or', filters]);
+          return this;
+        },
         insert(rows) {
           operation.type = 'insert';
           operation.rows = rows;
           return this;
         },
+        upsert(rows, options) {
+          operation.type = 'upsert';
+          operation.rows = rows;
+          operation.options = options;
+          return this;
+        },
         async single() {
+          if (table === 'device_tokens') {
+            return { data: { id: 'device-token-id', ...operation.rows[0] }, error: null };
+          }
           return {
             data: {
               id: 'notification-id',
@@ -37,8 +55,26 @@ function createSupabaseMock() {
             error: null
           };
         },
+        async maybeSingle() {
+          if (table === 'devices') {
+            return {
+              data: {
+                device_id: 'test-device-id',
+                token_hash: hashDeviceToken('verified-device-token')
+              },
+              error: null
+            };
+          }
+          return { data: null, error: null };
+        },
         then(resolve, reject) {
-          return Promise.resolve({ data: [], error: null }).then(resolve, reject);
+          const data = table === 'module_sessions'
+            ? activeSessionDevices
+              .filter((deviceId) => !operation.filters.some(([column, value]) =>
+                column === 'device_id' && value !== deviceId))
+              .map((device_id) => ({ device_id }))
+            : [];
+          return Promise.resolve({ data, error: null }).then(resolve, reject);
         }
       };
     }
@@ -103,8 +139,15 @@ test('notification API key is scoped to the module and sender cannot impersonate
       assert.deepEqual(tokenLookup.filters, [
         ['module_user_id', 'user-42'],
         ['module_name', 'kang_jati'],
-        ['device_id', 'test-device-id']
+        ['device_id', ['test-device-id'], 'in']
       ]);
+      const activeSessions = operations.find((operation) => operation.table === 'module_sessions');
+      assert.deepEqual(activeSessions.filters.slice(0, 3), [
+        ['module_name', 'kang_jati'],
+        ['module_user_id', 'user-42'],
+        ['status', 'active']
+      ]);
+      assert.match(activeSessions.filters[3][1], /expires_at\.is\.null,expires_at\.gt\./);
       const notificationWrite = operations.find((operation) => operation.table === 'notifications');
       assert.deepEqual(notificationWrite.rows[0], {
         target_user_id: 'user-42',
@@ -117,6 +160,64 @@ test('notification API key is scoped to the module and sender cannot impersonate
   } finally {
     if (previousKeys === undefined) delete process.env.MODULE_API_KEYS;
     else process.env.MODULE_API_KEYS = previousKeys;
+  }
+});
+
+test('notification delivery skips devices without an active session', async () => {
+  const previousKeys = process.env.MODULE_API_KEYS;
+  process.env.MODULE_API_KEYS = JSON.stringify({ kang_jati: 'kang-secret' });
+  const { supabase, operations } = createSupabaseMock({ activeSessionDevices: [] });
+
+  try {
+    await withServer(supabase, async (baseUrl) => {
+      const response = await fetch(`${baseUrl}/api/send-notification`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-API-Key': 'kang-secret' },
+        body: JSON.stringify({
+          module_name: 'kang_jati',
+          target_user_id: 'user-42',
+          title: 'Test',
+          body: 'Message'
+        })
+      });
+      const result = await response.json();
+
+      assert.equal(response.status, 201);
+      assert.equal(result.fcm_tokens_found, 0);
+      assert.equal(operations.some((operation) => operation.table === 'device_tokens'), false);
+    });
+  } finally {
+    if (previousKeys === undefined) delete process.env.MODULE_API_KEYS;
+    else process.env.MODULE_API_KEYS = previousKeys;
+  }
+});
+
+test('trusted device-token registration requires an active session on that device', async () => {
+  const previousKey = process.env.KANG_JATI_API_KEY;
+  process.env.KANG_JATI_API_KEY = 'kang-secret';
+  const { supabase, operations } = createSupabaseMock({ activeSessionDevices: [] });
+
+  try {
+    await withServer(supabase, async (baseUrl) => {
+      const response = await fetch(`${baseUrl}/api/device-tokens`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-API-Key': 'kang-secret',
+          'X-Device-ID': 'test-device-id',
+          'X-Device-Token': 'verified-device-token'
+        },
+        body: JSON.stringify({ module_name: 'kang_jati', module_user_id: 'user-42', fcm_token: 'token' })
+      });
+
+      assert.equal(response.status, 403);
+      assert.equal(operations.some((operation) =>
+        operation.table === 'device_tokens' && operation.type === 'upsert'
+      ), false);
+    });
+  } finally {
+    if (previousKey === undefined) delete process.env.KANG_JATI_API_KEY;
+    else process.env.KANG_JATI_API_KEY = previousKey;
   }
 });
 

@@ -5,6 +5,7 @@ const {
   requireRegisteredDevice
 } = require('../services/device-auth');
 const { ModuleLogoutError, requestModuleLogout } = require('../services/module-logout');
+const { getActiveSessionDeviceIds } = require('../services/module-sessions');
 
 const INTEGRATION_MODULES = new Set([
   'warung_jati',
@@ -188,25 +189,52 @@ function createUserProfileRouter(supabase, authClients = {}, options = {}) {
   }
 
   router.get('/api/profile', (req, res, next) =>
-    requireRegisteredDevice(supabase, req, res, next), async (req, res) => {
-      try {
-        const { data, error } = await supabase
-          .from('user_module_accounts_griya')
-          .select('*')
+  requireRegisteredDevice(supabase, req, res, next), async (req, res) => {
+    try {
+      const [currentRes, accountsRes, sessionsRes, historyRes] = await Promise.all([
+        supabase.from('user_module_accounts_griya')
+          .select('*').eq('device_id', req.deviceId)
+          .order('last_used_at', { ascending: false }).limit(1).maybeSingle(),
+        supabase.from('user_module_accounts_griya')
+          .select('id, module_name, module_user_id, full_name, email, phone, role, profile_photo_url, account_status, last_login_at, last_used_at')
           .eq('device_id', req.deviceId)
-          .order('last_used_at', { ascending: false })
-          .limit(1);
-        if (error) throw error;
-        return res.status(200).json({
-          success: true,
-          message: data?.length ? 'Akun terakhir digunakan berhasil diambil.' : 'Belum ada akun modul pada perangkat.',
-          data: data?.[0] || null
-        });
-      } catch (error) {
-        console.error('Pengambilan profil:', error);
-        return res.status(500).json({ success: false, message: 'Gagal mengambil profil.', data: null });
-      }
-    });
+          .order('last_used_at', { ascending: false }),
+        supabase.from('user_login_history_griya')
+          .select('id, account_id, session_id, login_at, ended_at, status, device_info')
+          .eq('device_id', req.deviceId).eq('status', 'active')
+          .order('login_at', { ascending: false }),
+        supabase.from('user_login_history_griya')
+          .select('id, account_id, session_id, login_at, ended_at, status, device_info')
+          .eq('device_id', req.deviceId)
+          .order('login_at', { ascending: false }).limit(20)
+      ]);
+      if (currentRes.error) throw currentRes.error;
+      if (accountsRes.error) throw accountsRes.error;
+      if (sessionsRes.error) throw sessionsRes.error;
+      if (historyRes.error) throw historyRes.error;
+
+      const ids = [...new Set([
+        ...(accountsRes.data || []).map(a => a.id),
+        ...(sessionsRes.data || []).map(s => s.account_id),
+        ...(historyRes.data || []).map(h => h.account_id)
+      ])];
+      const map = ids.length ? await accountsById(supabase, ids) : {};
+
+      return res.status(200).json({
+        success: true,
+        message: 'Profil berhasil diambil.',
+        data: {
+          current_account: currentRes.data || null,
+          accounts: accountsRes.data || [],
+          sessions: (sessionsRes.data || []).map(s => ({ ...s, account: map[s.account_id] || null })),
+          login_history: (historyRes.data || []).map(h => ({ ...h, account: map[h.account_id] || null }))
+        }
+      });
+    } catch (error) {
+      console.error('Pengambilan profil:', error);
+      return res.status(500).json({ success: false, message: 'Gagal mengambil profil.', data: null });
+    }
+  });
 
   router.get('/api/profile/accounts', (req, res, next) =>
     requireRegisteredDevice(supabase, req, res, next), async (req, res) => {
@@ -429,6 +457,19 @@ function createUserProfileRouter(supabase, authClients = {}, options = {}) {
       return res.status(400).json({ success: false, message: 'fcm_token wajib diisi dan maksimal 4096 karakter.', data: null });
     }
     try {
+      const activeDeviceIds = await getActiveSessionDeviceIds(supabase, {
+        moduleName: req.profileModuleName,
+        moduleUserId: req.profileModuleUser.id,
+        deviceId: req.deviceId
+      });
+      if (!activeDeviceIds.includes(req.deviceId)) {
+        return res.status(403).json({
+          success: false,
+          message: 'Sesi login aktif untuk akun ini tidak ditemukan di perangkat.',
+          data: null
+        });
+      }
+
       const { data, error } = await supabase
         .from('device_tokens')
         .upsert([{
@@ -464,6 +505,72 @@ function createUserProfileRouter(supabase, authClients = {}, options = {}) {
     } catch (error) {
       console.error('Pengambilan notifikasi:', error);
       return res.status(500).json({ success: false, message: 'Gagal mengambil notifikasi.', data: null });
+    }
+  });
+
+  router.patch('/api/profile/:moduleName/notifications/read-all', requireModuleUser, async (req, res) => {
+    try {
+      const { data, error, count } = await supabase
+        .from('notifications')
+        .update({ is_read: true }, { count: 'exact' })
+        .eq('module_name', req.profileModuleName)
+        .eq('target_user_id', req.profileModuleUser.id)
+        .eq('is_read', false)
+        .select('id');
+      if (error) throw error;
+      return res.status(200).json({
+        success: true,
+        message: 'Seluruh notifikasi berhasil ditandai sudah dibaca.',
+        updated: count ?? data?.length ?? 0,
+        data: null
+      });
+    } catch (error) {
+      console.error('Penandaan seluruh notifikasi sudah dibaca:', error);
+      return res.status(500).json({ success: false, message: 'Gagal menandai seluruh notifikasi sudah dibaca.', data: null });
+    }
+  });
+
+  router.patch('/api/profile/:moduleName/notifications/:notificationId/read', requireModuleUser, async (req, res) => {
+    if (!isUuid(req.params.notificationId)) {
+      return res.status(400).json({ success: false, message: 'notification_id harus UUID yang valid.', data: null });
+    }
+    try {
+      const { data, error } = await supabase
+        .from('notifications')
+        .update({ is_read: true })
+        .eq('id', req.params.notificationId)
+        .eq('module_name', req.profileModuleName)
+        .eq('target_user_id', req.profileModuleUser.id)
+        .select('id, is_read')
+        .maybeSingle();
+      if (error) throw error;
+      if (!data) return res.status(404).json({ success: false, message: 'Notifikasi tidak ditemukan.', data: null });
+      return res.status(200).json({ success: true, message: 'Notifikasi berhasil ditandai sudah dibaca.', data });
+    } catch (error) {
+      console.error('Penandaan notifikasi sudah dibaca:', error);
+      return res.status(500).json({ success: false, message: 'Gagal menandai notifikasi sudah dibaca.', data: null });
+    }
+  });
+
+  router.delete('/api/profile/:moduleName/notifications/:notificationId', requireModuleUser, async (req, res) => {
+    if (!isUuid(req.params.notificationId)) {
+      return res.status(400).json({ success: false, message: 'notification_id harus UUID yang valid.', data: null });
+    }
+    try {
+      const { data, error } = await supabase
+        .from('notifications')
+        .delete()
+        .eq('id', req.params.notificationId)
+        .eq('module_name', req.profileModuleName)
+        .eq('target_user_id', req.profileModuleUser.id)
+        .select('id')
+        .maybeSingle();
+      if (error) throw error;
+      if (!data) return res.status(404).json({ success: false, message: 'Notifikasi tidak ditemukan.', data: null });
+      return res.status(200).json({ success: true, message: 'Notifikasi berhasil dihapus.', data });
+    } catch (error) {
+      console.error('Penghapusan notifikasi:', error);
+      return res.status(500).json({ success: false, message: 'Gagal menghapus notifikasi.', data: null });
     }
   });
 

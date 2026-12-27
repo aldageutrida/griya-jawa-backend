@@ -2,6 +2,7 @@ const express = require('express');
 const requireModuleApiKey = require('../middleware/require-module-api-key');
 const getFirebaseMessaging = require('../services/firebase-messaging');
 const { validDeviceId, requireRegisteredDevice } = require('../services/device-auth');
+const { getActiveSessionDeviceIds } = require('../services/module-sessions');
 
 function createNotificationsRouter(supabase) {
   const router = express.Router();
@@ -27,16 +28,22 @@ function createNotificationsRouter(supabase) {
         return res.status(400).json({ error: 'device_id tidak valid.' });
       }
 
-      const tokenQuery = supabase
-        .from('device_tokens')
-        .select('fcm_token')
-        .eq('module_user_id', target_user_id.trim())
-        .eq('module_name', req.integrationModuleName);
-      if (typeof deviceId === 'string') {
-        tokenQuery.eq('device_id', deviceId.trim());
+      const activeDeviceIds = await getActiveSessionDeviceIds(supabase, {
+        moduleName: req.integrationModuleName,
+        moduleUserId: target_user_id.trim(),
+        deviceId: typeof deviceId === 'string' ? deviceId.trim() : undefined
+      });
+      let tokens = [];
+      if (activeDeviceIds.length > 0) {
+        const { data, error } = await supabase
+          .from('device_tokens')
+          .select('fcm_token')
+          .eq('module_user_id', target_user_id.trim())
+          .eq('module_name', req.integrationModuleName)
+          .in('device_id', activeDeviceIds);
+        if (error) throw error;
+        tokens = data || [];
       }
-      const { data: tokens, error: tokenError } = await tokenQuery;
-      if (tokenError) throw tokenError;
 
       const messaging = tokens.length > 0 ? getFirebaseMessaging() : null;
       const { data: notification, error: notificationError } = await supabase
@@ -106,6 +113,17 @@ function createNotificationsRouter(supabase) {
     }
 
     try {
+      const activeDeviceIds = await getActiveSessionDeviceIds(supabase, {
+        moduleName: req.integrationModuleName,
+        moduleUserId: module_user_id.trim(),
+        deviceId: req.deviceId
+      });
+      if (!activeDeviceIds.includes(req.deviceId)) {
+        return res.status(403).json({
+          error: 'Sesi login aktif untuk akun ini tidak ditemukan di perangkat.'
+        });
+      }
+
       const { data, error } = await supabase
         .from('device_tokens')
         .upsert([{
