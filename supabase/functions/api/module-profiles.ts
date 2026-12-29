@@ -1,4 +1,4 @@
-import express from 'express';
+import { Hono } from 'jsr:@hono/hono@^4';
 import { randomUUID } from 'node:crypto';
 import {
   getModuleApiKey,
@@ -7,8 +7,7 @@ import {
 } from './module-api-keys.ts';
 import {
   hashDeviceToken,
-  validDeviceId,
-  requireRegisteredDeviceId
+  validDeviceId
 } from './device-auth.ts';
 
 const PROFILE_FIELDS: Record<string, number> = {
@@ -57,17 +56,15 @@ function validDeviceInfo(value: any): boolean {
 }
 
 export function createModuleProfilesRouter(supabase: any) {
-  const router = express.Router();
+  const app = new Hono();
 
-  router.post('/device/register', async (req: any, res: any) => {
-    const deviceId = typeof req.body?.device_id === 'string' ? req.body.device_id.trim() : '';
+  app.post('/device/register', async (c: any) => {
+    const body = await c.req.json().catch(() => ({}));
+    const deviceId = typeof body?.device_id === 'string' ? body.device_id.trim() : '';
     if (!validDeviceId(deviceId)) {
-      return res.status(400).json({
-        success: false,
-        message: 'device_id tidak valid.',
-        data: null
-      });
+      return c.json({ success: false, message: 'device_id tidak valid.', data: null }, 400);
     }
+
     const deviceToken = randomUUID().replace(/-/g, '') + randomUUID().replace(/-/g, '');
     try {
       const { error } = await supabase
@@ -76,56 +73,87 @@ export function createModuleProfilesRouter(supabase: any) {
           device_id: deviceId,
           token_hash: hashDeviceToken(deviceToken)
         }]);
+
       if (error?.code === '23505') {
-        return res.status(409).json({
-          success: false,
-          message: 'Perangkat sudah terdaftar.',
-          data: null
-        });
+        return c.json({ success: false, message: 'Perangkat sudah terdaftar.', data: null }, 409);
       }
       if (error) throw error;
-      return res.status(201).json({
+
+      return c.json({
         success: true,
         message: 'Perangkat berhasil didaftarkan.',
         data: { device_id: deviceId, device_token: deviceToken }
-      });
+      }, 201);
     } catch (error) {
       console.error('Registrasi perangkat:', error);
-      return res.status(500).json({
-        success: false,
-        message: 'Gagal mendaftarkan perangkat.',
-        data: null
-      });
+      return c.json({ success: false, message: 'Gagal mendaftarkan perangkat.', data: null }, 500);
     }
   });
 
-  function requireModuleEventKey(req: any, res: any, next: any) {
-    const moduleName = req.body?.module_name;
-    if (!isSupportedModule(moduleName)) {
-      return res.status(400).json({ success: false, message: 'Nama modul tidak valid.' });
-    }
+  function requireModuleEventKey() {
+    return async (c: any, next: any) => {
+      const body = await c.req.json().catch(() => ({}));
+      const moduleName = body?.module_name;
+      if (!isSupportedModule(moduleName)) {
+        return c.json({ success: false, message: 'Nama modul tidak valid.' }, 400);
+      }
 
-    const expectedKey = getModuleApiKey(moduleName);
-    if (!expectedKey) {
-      return res.status(503).json({ success: false, message: 'Kunci API modul belum dikonfigurasi.' });
-    }
-    if (!validModuleApiKey(req.get('x-api-key'), expectedKey)) {
-      return res.status(401).json({ success: false, message: 'API key modul tidak valid.' });
-    }
-    req.integrationModuleName = moduleName;
-    return next();
+      const expectedKey = getModuleApiKey(moduleName);
+      if (!expectedKey) {
+        return c.json({ success: false, message: 'Kunci API modul belum dikonfigurasi.' }, 503);
+      }
+      if (!validModuleApiKey(c.req.header('x-api-key'), expectedKey)) {
+        return c.json({ success: false, message: 'API key modul tidak valid.' }, 401);
+      }
+
+      c.set('integrationModuleName', moduleName);
+      c.set('body', body);
+      await next();
+    };
   }
 
-  async function getActiveModule(req: any) {
+  async function getActiveModule(moduleName: string) {
     return supabase
       .from('modules')
       .select('name, is_active')
-      .eq('name', req.integrationModuleName)
+      .eq('name', moduleName)
       .maybeSingle();
   }
 
-  router.post('/module-events/login', requireModuleEventKey, async (req: any, res: any) => {
+  // Helper: validasi perangkat dari body/header
+  async function resolveDeviceId(c: any, body: any): Promise<{ ok: boolean; deviceId?: string; response?: Response }> {
+    const deviceId = typeof body?.device_id === 'string'
+      ? body.device_id.trim()
+      : (c.req.header('x-device-id') || '').trim();
+    const deviceToken = (c.req.header('x-device-token') || '').trim();
+
+    if (!validDeviceId(deviceId)) {
+      return { ok: false, response: c.json({ success: false, message: 'device_id tidak valid.', data: null }, 400) };
+    }
+    if (!deviceToken) {
+      return { ok: false, response: c.json({ success: false, message: 'Token perangkat wajib diisi.', data: null }, 401) };
+    }
+
+    const { data, error } = await supabase
+      .from('devices')
+      .select('device_id, token_hash')
+      .eq('device_id', deviceId)
+      .maybeSingle();
+    if (error) throw error;
+
+    // validDeviceToken diimpor dari device-auth
+    const { validDeviceToken } = await import('./device-auth.ts');
+    if (!data || !validDeviceToken(deviceToken, data.token_hash)) {
+      return { ok: false, response: c.json({ success: false, message: 'Perangkat tidak valid atau tidak terverifikasi.', data: null }, 401) };
+    }
+
+    return { ok: true, deviceId };
+  }
+
+  app.post('/module-events/login', requireModuleEventKey(), async (c: any) => {
     try {
+      const body = c.get('body');
+      const moduleName = c.get('integrationModuleName') as string;
       const {
         module_user_id: moduleUserId,
         full_name: fullName,
@@ -135,29 +163,32 @@ export function createModuleProfilesRouter(supabase: any) {
         profile_photo_url: profilePhotoUrl,
         account_status: accountStatus,
         device_info: deviceInfo = {}
-      } = req.body || {};
-      const deviceId = await requireRegisteredDeviceId(supabase, req, res);
-      if (!deviceId) return;
+      } = body || {};
+
+      const deviceResult = await resolveDeviceId(c, body);
+      if (!deviceResult.ok) return deviceResult.response;
+      const deviceId = deviceResult.deviceId!;
+
       if (!safeString(moduleUserId, 100)) {
-        return res.status(400).json({ success: false, message: 'module_user_id wajib diisi.' });
+        return c.json({ success: false, message: 'module_user_id wajib diisi.' }, 400);
       }
-      const profileError = validateProfileFields(req.body || {});
-      if (profileError) return res.status(400).json({ success: false, message: profileError });
+      const profileError = validateProfileFields(body || {});
+      if (profileError) return c.json({ success: false, message: profileError }, 400);
       if (!validDeviceInfo(deviceInfo)) {
-        return res.status(400).json({ success: false, message: 'device_info tidak valid.' });
+        return c.json({ success: false, message: 'device_info tidak valid.' }, 400);
       }
 
-      const { data: module, error: moduleError } = await getActiveModule(req);
+      const { data: module, error: moduleError } = await getActiveModule(moduleName);
       if (moduleError) throw moduleError;
       if (!module?.is_active) {
-        return res.status(404).json({ success: false, message: 'Modul tidak aktif.' });
+        return c.json({ success: false, message: 'Modul tidak aktif.' }, 404);
       }
 
       const now = new Date().toISOString();
       const { data: account, error: accountError } = await supabase
         .from('user_module_accounts_griya')
         .upsert([{
-          module_name: req.integrationModuleName,
+          module_name: moduleName,
           module_user_id: moduleUserId.trim(),
           device_id: deviceId,
           full_name: typeof fullName === 'string' ? fullName.trim() || null : null,
@@ -187,39 +218,44 @@ export function createModuleProfilesRouter(supabase: any) {
         }]);
       if (sessionError) throw sessionError;
 
-      return res.status(201).json({
+      return c.json({
         success: true,
         message: 'Login akun modul berhasil dicatat.',
         data: {
           account_id: account.id,
           session_id: sessionId,
-          module_name: req.integrationModuleName,
+          module_name: moduleName,
           module_user_id: moduleUserId.trim(),
           device_id: deviceId,
           status: 'active'
         }
-      });
+      }, 201);
     } catch (error) {
       console.error('Pencatatan login akun modul:', error);
-      return res.status(500).json({ success: false, message: 'Gagal mencatat login akun modul.' });
+      return c.json({ success: false, message: 'Gagal mencatat login akun modul.' }, 500);
     }
   });
 
-  router.post('/module-events/profile', requireModuleEventKey, async (req: any, res: any) => {
+  app.post('/module-events/profile', requireModuleEventKey(), async (c: any) => {
     try {
-      const { module_user_id: moduleUserId } = req.body || {};
-      const deviceId = await requireRegisteredDeviceId(supabase, req, res);
-      if (!deviceId) return;
+      const body = c.get('body');
+      const moduleName = c.get('integrationModuleName') as string;
+      const moduleUserId = body?.module_user_id;
+
+      const deviceResult = await resolveDeviceId(c, body);
+      if (!deviceResult.ok) return deviceResult.response;
+      const deviceId = deviceResult.deviceId!;
+
       if (!safeString(moduleUserId, 100)) {
-        return res.status(400).json({ success: false, message: 'module_user_id wajib diisi.' });
+        return c.json({ success: false, message: 'module_user_id wajib diisi.' }, 400);
       }
-      const profileError = validateProfileFields(req.body || {});
-      if (profileError) return res.status(400).json({ success: false, message: profileError });
+      const profileError = validateProfileFields(body || {});
+      if (profileError) return c.json({ success: false, message: profileError }, 400);
 
       const changes: Record<string, any> = { updated_at: new Date().toISOString() };
       for (const field of Object.keys(PROFILE_FIELDS)) {
-        if (req.body[field] !== undefined) {
-          const value = req.body[field];
+        if (body[field] !== undefined) {
+          const value = body[field];
           changes[field] = typeof value === 'string' ? value.trim() || null : null;
         }
       }
@@ -229,46 +265,46 @@ export function createModuleProfilesRouter(supabase: any) {
         .from('user_module_accounts_griya')
         .update(changes)
         .eq('device_id', deviceId)
-        .eq('module_name', req.integrationModuleName)
+        .eq('module_name', moduleName)
         .eq('module_user_id', moduleUserId.trim())
         .select('id')
         .maybeSingle();
       if (error) throw error;
-      if (!data) return res.status(404).json({ success: false, message: 'Akun modul belum terdaftar.' });
+      if (!data) return c.json({ success: false, message: 'Akun modul belum terdaftar.' }, 404);
 
-      return res.status(200).json({ success: true, message: 'Profil akun modul berhasil diperbarui.' });
+      return c.json({ success: true, message: 'Profil akun modul berhasil diperbarui.' });
     } catch (error) {
       console.error('Pembaruan profil akun modul:', error);
-      return res.status(500).json({ success: false, message: 'Gagal memperbarui profil akun modul.' });
+      return c.json({ success: false, message: 'Gagal memperbarui profil akun modul.' }, 500);
     }
   });
 
-  async function updateSessionStatus(req: any, res: any, status: string) {
-    const { module_user_id: moduleUserId, session_id: sessionId } = req.body || {};
+  async function updateSessionStatus(c: any, body: any, status: string) {
+    const moduleName = c.get('integrationModuleName') as string;
+    const { module_user_id: moduleUserId, session_id: sessionId } = body || {};
+
     if (!safeString(moduleUserId, 100) || !isUuid(sessionId)) {
-      return res.status(400).json({
-        success: false,
-        message: 'module_user_id dan session_id wajib diisi.'
-      });
+      return c.json({ success: false, message: 'module_user_id dan session_id wajib diisi.' }, 400);
     }
 
     try {
-      const deviceId = await requireRegisteredDeviceId(supabase, req, res);
-      if (!deviceId) return;
+      const deviceResult = await resolveDeviceId(c, body);
+      if (!deviceResult.ok) return deviceResult.response;
+      const deviceId = deviceResult.deviceId!;
+
       const { data: account, error: accountError } = await supabase
         .from('user_module_accounts_griya')
         .select('id')
         .eq('device_id', deviceId)
-        .eq('module_name', req.integrationModuleName)
+        .eq('module_name', moduleName)
         .eq('module_user_id', moduleUserId.trim())
         .maybeSingle();
       if (accountError) throw accountError;
-      if (!account) return res.status(404).json({ success: false, message: 'Akun modul belum terdaftar.' });
+      if (!account) return c.json({ success: false, message: 'Akun modul belum terdaftar.' }, 404);
 
       const values: Record<string, any> = { status };
-      if (status !== 'active') {
-        values.ended_at = new Date().toISOString();
-      }
+      if (status !== 'active') values.ended_at = new Date().toISOString();
+
       const { data, error } = await supabase
         .from('user_login_history_griya')
         .update(values)
@@ -279,29 +315,33 @@ export function createModuleProfilesRouter(supabase: any) {
         .select('session_id')
         .maybeSingle();
       if (error) throw error;
-      if (!data) return res.status(404).json({ success: false, message: 'Sesi aktif tidak ditemukan.' });
-return res.status(200).json({
-  success: true,
-  message: 'Status sesi berhasil diperbarui.',
-  status,
-  session_id: data.session_id
-});
+      if (!data) return c.json({ success: false, message: 'Sesi aktif tidak ditemukan.' }, 404);
+
+      return c.json({
+        success: true,
+        message: 'Status sesi berhasil diperbarui.',
+        status,
+        session_id: data.session_id
+      });
     } catch (error) {
       console.error('Pembaruan status sesi akun modul:', error);
-      return res.status(500).json({ success: false, message: 'Gagal memperbarui status sesi.' });
+      return c.json({ success: false, message: 'Gagal memperbarui status sesi.' }, 500);
     }
   }
 
-  router.post('/module-events/logout', requireModuleEventKey, (req: any, res: any) =>
-    updateSessionStatus(req, res, 'logged_out'));
-
-  router.post('/module-events/session-status', requireModuleEventKey, (req: any, res: any) => {
-    const { status } = req.body || {};
-    if (status !== 'expired' && status !== 'revoked') {
-      return res.status(400).json({ success: false, message: 'Status hanya boleh expired atau revoked.' });
-    }
-    return updateSessionStatus(req, res, status);
+  app.post('/module-events/logout', requireModuleEventKey(), async (c: any) => {
+    const body = c.get('body');
+    return updateSessionStatus(c, body, 'logged_out');
   });
 
-  return router;
+  app.post('/module-events/session-status', requireModuleEventKey(), async (c: any) => {
+    const body = c.get('body');
+    const { status } = body || {};
+    if (status !== 'expired' && status !== 'revoked') {
+      return c.json({ success: false, message: 'Status hanya boleh expired atau revoked.' }, 400);
+    }
+    return updateSessionStatus(c, body, status);
+  });
+
+  return app;
 }

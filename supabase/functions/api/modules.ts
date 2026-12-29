@@ -1,9 +1,9 @@
-import express from 'express';
+import { Hono } from 'jsr:@hono/hono@^4';
 
 export function createModulesRouter(supabase: any) {
-  const router = express.Router();
+  const app = new Hono();
 
-  router.get('/modules', async (_req: any, res: any) => {
+  app.get('/modules', async (c: any) => {
     try {
       const { data, error } = await supabase
         .from('modules')
@@ -13,7 +13,7 @@ export function createModulesRouter(supabase: any) {
 
       if (error) throw error;
 
-      return res.status(200).json({
+      return c.json({
         success: true,
         message: 'Berhasil mengambil daftar modul',
         total_modules: data.length,
@@ -21,9 +21,9 @@ export function createModulesRouter(supabase: any) {
       });
     } catch (error) {
       console.error(error);
-      return res.status(500).json({ success: false, message: 'Gagal mengambil daftar modul.' });
+      return c.json({ success: false, message: 'Gagal mengambil daftar modul.' }, 500);
     }
   });
 
-  return router;
+  return app;
 }

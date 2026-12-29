@@ -95,6 +95,22 @@ async function moduleAccountIds(supabase, moduleName, moduleUserId, deviceId) {
   return (data || []).map((account) => account.id);
 }
 
+// ===== FUNGSI BANTU BARU =====
+async function activeAccountsForDevice(supabase, deviceId) {
+  const { data, error } = await supabase
+    .from('user_login_history_griya')
+    .select('account_id, account:user_module_accounts_griya!inner(id, module_name, module_user_id, full_name, email, profile_photo_url)')
+    .eq('device_id', deviceId)
+    .eq('status', 'active');
+  if (error) throw error;
+  const map = new Map();
+  (data || []).forEach((row) => {
+    const acc = row.account;
+    if (acc && acc.id && !map.has(acc.id)) map.set(acc.id, acc);
+  });
+  return [...map.values()];
+}
+
 function createUserProfileRouter(supabase, authClients = {}, options = {}) {
   const router = express.Router();
   const moduleLogout = options.requestModuleLogout || requestModuleLogout;
@@ -382,6 +398,164 @@ function createUserProfileRouter(supabase, authClients = {}, options = {}) {
         return res.status(500).json({ success: false, message: 'Gagal menghapus riwayat login.', data: null });
       }
     });
+
+  // =====================================================
+  // ENDPOINT NOTIFIKASI BERBASIS PERANGKAT (SESUAI REVISI FRONTEND)
+  // =====================================================
+
+  async function handleFcmToken(req, res) {
+    const { fcm_token: fcmToken } = req.body || {};
+    if (!fcmToken || typeof fcmToken !== 'string' || fcmToken.length > 4096) {
+      return res.status(400).json({ success: false, message: 'fcm_token wajib diisi dan maksimal 4096 karakter.', data: null });
+    }
+    try {
+      const accounts = await activeAccountsForDevice(supabase, req.deviceId);
+      if (!accounts.length) {
+        return res.status(404).json({ success: false, message: 'Tidak ada sesi modul aktif di perangkat ini.', data: null });
+      }
+      const now = new Date().toISOString();
+      const rows = accounts.map((a) => ({
+        module_name: a.module_name,
+        module_user_id: a.module_user_id,
+        device_id: req.deviceId,
+        fcm_token: fcmToken.trim(),
+        updated_at: now
+      }));
+      const { error } = await supabase
+        .from('device_tokens')
+        .upsert(rows, { onConflict: 'module_name,module_user_id,device_id,fcm_token' });
+      if (error) throw error;
+      return res.status(200).json({
+        success: true,
+        message: 'Token perangkat berhasil disimpan untuk semua sesi aktif.',
+        data: { saved_for: rows.length }
+      });
+    } catch (error) {
+      console.error('Simpan FCM token perangkat:', error);
+      return res.status(500).json({ success: false, message: 'Gagal menyimpan token perangkat.', data: null });
+    }
+  }
+
+  router.post('/api/device/fcm-token',
+    (req, res, next) => requireRegisteredDevice(supabase, req, res, next), handleFcmToken);
+  router.post('/api/notifications/device-tokens',
+    (req, res, next) => requireRegisteredDevice(supabase, req, res, next), handleFcmToken);
+
+  router.get('/api/notifications', (req, res, next) =>
+    requireRegisteredDevice(supabase, req, res, next), async (req, res) => {
+    const page = pagination(req);
+    if (!page) return res.status(400).json({ success: false, message: 'limit harus 1-100 dan offset harus bilangan >= 0.', data: null });
+    try {
+      const accounts = await activeAccountsForDevice(supabase, req.deviceId);
+      if (!accounts.length) {
+        return res.status(200).json({ success: true, message: 'Tidak ada notifikasi.', total: 0, data: [] });
+      }
+      const pairs = accounts.map((a) => `and(module_name.eq.${a.module_name},target_user_id.eq.${a.module_user_id})`).join(',');
+      const { data, error, count } = await supabase
+        .from('notifications')
+        .select('id, target_user_id, module_name, device_id, title, body, is_read, created_at', { count: 'exact' })
+        .or(pairs)
+        .or(`device_id.is.null,device_id.eq.${req.deviceId}`)
+        .order('created_at', { ascending: false })
+        .range(page.offset, page.offset + page.limit - 1);
+      if (error) throw error;
+      return res.status(200).json({
+        success: true,
+        message: 'Notifikasi berhasil diambil.',
+        total: count || 0,
+        limit: page.limit,
+        offset: page.offset,
+        data: data || []
+      });
+    } catch (error) {
+      console.error('Ambil notifikasi perangkat:', error);
+      return res.status(500).json({ success: false, message: 'Gagal mengambil notifikasi.', data: null });
+    }
+  });
+
+  router.patch('/api/notifications/read-all', (req, res, next) =>
+    requireRegisteredDevice(supabase, req, res, next), async (req, res) => {
+    try {
+      const accounts = await activeAccountsForDevice(supabase, req.deviceId);
+      if (!accounts.length) {
+        return res.status(200).json({ success: true, message: 'Tidak ada notifikasi untuk ditandai.', updated: 0, data: null });
+      }
+      const pairs = accounts.map((a) => `and(module_name.eq.${a.module_name},target_user_id.eq.${a.module_user_id})`).join(',');
+      const { data, error, count } = await supabase
+        .from('notifications')
+        .update({ is_read: true }, { count: 'exact' })
+        .or(pairs)
+        .or(`device_id.is.null,device_id.eq.${req.deviceId}`)
+        .eq('is_read', false)
+        .select('id');
+      if (error) throw error;
+      return res.status(200).json({
+        success: true,
+        message: 'Seluruh notifikasi berhasil ditandai sudah dibaca.',
+        updated: count ?? data?.length ?? 0,
+        data: null
+      });
+    } catch (error) {
+      console.error('Tandai semua notifikasi dibaca:', error);
+      return res.status(500).json({ success: false, message: 'Gagal menandai seluruh notifikasi sudah dibaca.', data: null });
+    }
+  });
+
+  router.patch('/api/notifications/:id/read', (req, res, next) =>
+    requireRegisteredDevice(supabase, req, res, next), async (req, res) => {
+    if (!isUuid(req.params.id)) {
+      return res.status(400).json({ success: false, message: 'notification_id harus UUID yang valid.', data: null });
+    }
+    try {
+      const accounts = await activeAccountsForDevice(supabase, req.deviceId);
+      if (!accounts.length) {
+        return res.status(404).json({ success: false, message: 'Notifikasi tidak ditemukan.', data: null });
+      }
+      const pairs = accounts.map((a) => `and(module_name.eq.${a.module_name},target_user_id.eq.${a.module_user_id})`).join(',');
+      const { data, error } = await supabase
+        .from('notifications')
+        .update({ is_read: true })
+        .eq('id', req.params.id)
+        .or(pairs)
+        .or(`device_id.is.null,device_id.eq.${req.deviceId}`)
+        .select('id, is_read')
+        .maybeSingle();
+      if (error) throw error;
+      if (!data) return res.status(404).json({ success: false, message: 'Notifikasi tidak ditemukan.', data: null });
+      return res.status(200).json({ success: true, message: 'Notifikasi berhasil ditandai sudah dibaca.', data });
+    } catch (error) {
+      console.error('Tandai notifikasi dibaca:', error);
+      return res.status(500).json({ success: false, message: 'Gagal menandai notifikasi sudah dibaca.', data: null });
+    }
+  });
+
+  router.delete('/api/notifications/:id', (req, res, next) =>
+    requireRegisteredDevice(supabase, req, res, next), async (req, res) => {
+    if (!isUuid(req.params.id)) {
+      return res.status(400).json({ success: false, message: 'notification_id harus UUID yang valid.', data: null });
+    }
+    try {
+      const accounts = await activeAccountsForDevice(supabase, req.deviceId);
+      if (!accounts.length) {
+        return res.status(404).json({ success: false, message: 'Notifikasi tidak ditemukan.', data: null });
+      }
+      const pairs = accounts.map((a) => `and(module_name.eq.${a.module_name},target_user_id.eq.${a.module_user_id})`).join(',');
+      const { data, error } = await supabase
+        .from('notifications')
+        .delete()
+        .eq('id', req.params.id)
+        .or(pairs)
+        .or(`device_id.is.null,device_id.eq.${req.deviceId}`)
+        .select('id')
+        .maybeSingle();
+      if (error) throw error;
+      if (!data) return res.status(404).json({ success: false, message: 'Notifikasi tidak ditemukan.', data: null });
+      return res.status(200).json({ success: true, message: 'Notifikasi berhasil dihapus.', data });
+    } catch (error) {
+      console.error('Hapus notifikasi:', error);
+      return res.status(500).json({ success: false, message: 'Gagal menghapus notifikasi.', data: null });
+    }
+  });
 
   router.post('/api/profile/:moduleName/login', requireModuleUser,
     (req, res, next) => requireRegisteredDevice(supabase, req, res, next), async (req, res) => {

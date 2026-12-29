@@ -1,6 +1,6 @@
 {
   "imports": {
-    "express": "npm:express@4",
+    "hono": "jsr:@hono/hono@^4",
     "@supabase/supabase-js": "npm:@supabase/supabase-js@2"
   },
   "nodeModulesDir": "auto",
